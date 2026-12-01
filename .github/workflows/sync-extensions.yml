@@ -1,0 +1,168 @@
+name: Sync Extensions
+
+on:
+  schedule:
+    # Every 6 hours (00:00, 06:00, 12:00, 18:00 UTC)
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-extensions
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: pecta675-ctrl/example-extension
+  SOURCE_WORKFLOW: build-all.yml
+  SOURCE_BRANCH: main
+
+jobs:
+  sync:
+    name: Sync WASM extensions
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout extindex
+        uses: actions/checkout@v4
+
+      - name: Find latest successful source run
+        id: source
+        env:
+          # GITHUB_TOKEN is scoped to this repository. If the source repo is
+          # private, or GitHub returns 404/403 for its artifacts, add a
+          # fine-grained PAT with "Actions: read" access to the source repo
+          # and save it as the SOURCE_REPO_TOKEN secret.
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          run_id="$(gh run list \
+            --repo "$SOURCE_REPO" \
+            --workflow "$SOURCE_WORKFLOW" \
+            --branch "$SOURCE_BRANCH" \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId')"
+
+          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+            echo "::error::No successful run of $SOURCE_WORKFLOW found in $SOURCE_REPO ($SOURCE_BRANCH)."
+            exit 1
+          fi
+
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "Latest successful source run: $run_id"
+
+      - name: Download artifacts from example-extension
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          rm -rf downloaded-ext
+          mkdir -p downloaded-ext
+
+          # The source workflow uploads with actions/upload-artifact and
+          # archive: false. gh run download assumes every artifact is a ZIP
+          # and fails on the raw .wasm files, so use the REST artifact
+          # endpoint instead. It returns the raw bytes for each artifact.
+          gh api \
+            "repos/$SOURCE_REPO/actions/runs/${{ steps.source.outputs.run_id }}/artifacts?per_page=100" \
+            --paginate \
+            --jq '.artifacts[] | select(.expired == false) | [.id, .name] | @tsv' \
+            > artifacts.tsv
+
+          if [ ! -s artifacts.tsv ]; then
+            echo "::error::The source run has no unexpired artifacts."
+            exit 1
+          fi
+
+          while IFS=$'\t' read -r artifact_id artifact_name; do
+            [ -n "$artifact_id" ] || continue
+            echo "Downloading $artifact_name (artifact $artifact_id)"
+            gh api "repos/$SOURCE_REPO/actions/artifacts/$artifact_id/zip" \
+              > "downloaded-ext/$artifact_name"
+          done < artifacts.tsv
+
+          echo "Downloaded files:"
+          find downloaded-ext -type f -printf '%P (%s bytes)\n' | sort
+
+      - name: Extract and collect WASM extensions
+        run: |
+          set -euo pipefail
+
+          mkdir -p data
+
+          is_zip() {
+            [ "$(od -An -tx1 -N4 "$1" | tr -d ' \n')" = "504b0304" ]
+          }
+
+          is_wasm() {
+            [ "$(od -An -tx1 -N4 "$1" | tr -d ' \n')" = "0061736d" ]
+          }
+
+          # Individual .wasm artifacts are raw files. all-providers.zip is a
+          # real ZIP, and could contain nested ZIPs, so unpack archives until
+          # none are left. Detecting by magic bytes keeps this working even
+          # if an artifact name does not have a helpful extension.
+          for _ in 1 2 3; do
+            found_zip=0
+            while IFS= read -r -d '' file; do
+              if is_zip "$file"; then
+                found_zip=1
+                target="${file}.unpacked"
+                mkdir -p "$target"
+                unzip -o -q "$file" -d "$target"
+                rm -f "$file"
+              fi
+            done < <(find downloaded-ext -type f -print0)
+
+            if [ "$found_zip" -eq 0 ]; then
+              break
+            fi
+          done
+
+          # Copy every .wasm file into data/. The combined ZIP contains the
+          # same providers as the individual artifacts, so overwrite is fine.
+          collected=0
+          while IFS= read -r -d '' file; do
+            if is_wasm "$file"; then
+              name="$(basename "$file")"
+              case "$name" in
+                *.wasm) ;;
+                *) name="${name}.wasm" ;;
+              esac
+              cp -f "$file" "data/$name"
+              collected=$((collected + 1))
+            fi
+          done < <(find downloaded-ext -type f -print0)
+
+          count="$(find data -maxdepth 1 -type f -name '*.wasm' | wc -l)"
+          echo "Copied $collected WASM file(s) from artifacts."
+          echo "data/ now contains $count WASM file(s):"
+          find data -maxdepth 1 -type f -name '*.wasm' -printf '%f\n' | sort
+
+          if [ "$collected" -eq 0 ]; then
+            echo "::error::No .wasm files were found in the downloaded artifacts."
+            exit 1
+          fi
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add data/ check.status run.java run.kt
+
+          if git diff --cached --quiet; then
+            echo "No extension changes to commit."
+            exit 0
+          fi
+
+          git commit -m "chore: sync latest extensions from example-extension"
+          git push
