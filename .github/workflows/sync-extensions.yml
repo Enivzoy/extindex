@@ -1,9 +1,11 @@
 name: Sync Extensions
 
 on:
-  #schedule:
-    # Every 6 hours (00:00, 06:00, 12:00, 18:00 UTC)
-    #- cron: '0 */6 * * *'
+  schedule:
+    - cron: '17 */6 * * *'
+  push:
+    branches: [main]
+    paths: ['data/**', 'scripts/manifest.py']
   workflow_dispatch:
 
 concurrency:
@@ -27,9 +29,12 @@ jobs:
     steps:
       - name: Checkout extindex
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Find latest successful source run
         id: source
+        if: github.event_name != 'push'
         env:
           # GITHUB_TOKEN is scoped to this repository. If the source repo is
           # private, or GitHub returns 404/403 for its artifacts, add a
@@ -39,24 +44,26 @@ jobs:
         run: |
           set -euo pipefail
 
-          run_id="$(gh run list \
+          gh run list \
             --repo "$SOURCE_REPO" \
             --workflow "$SOURCE_WORKFLOW" \
             --branch "$SOURCE_BRANCH" \
             --status success \
-            --limit 1 \
-            --json databaseId \
-            --jq '.[0].databaseId')"
-
-          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
-            echo "::error::No successful run of $SOURCE_WORKFLOW found in $SOURCE_REPO ($SOURCE_BRANCH)."
-            exit 1
-          fi
-
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-          echo "Latest successful source run: $run_id"
+            --limit 10 --json databaseId,createdAt \
+            --jq '.[] | [.databaseId, .createdAt] | @tsv' > runs.tsv
+          while IFS=$'\t' read -r run_id created; do
+            gh api "repos/$SOURCE_REPO/actions/runs/$run_id/artifacts?per_page=100" \
+              --paginate --jq '.artifacts[] | select(.expired == false) | [.id, .name] | @tsv' > artifacts.tsv
+            if [ -s artifacts.tsv ]; then
+              echo "created=$(date -d "$created" +%s)" >> "$GITHUB_OUTPUT"
+              echo "Using source run $run_id"
+              exit 0
+            fi
+          done < runs.tsv
+          echo "::warning::No current build artifacts. Keeping the last published providers."
 
       - name: Download artifacts from example-extension
+        if: steps.source.outputs.created != ''
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
@@ -69,19 +76,9 @@ jobs:
           # archive: false. gh run download assumes every artifact is a ZIP
           # and fails on the raw .wasm files, so use the REST artifact
           # endpoint instead. It returns the raw bytes for each artifact.
-          gh api \
-            "repos/$SOURCE_REPO/actions/runs/${{ steps.source.outputs.run_id }}/artifacts?per_page=100" \
-            --paginate \
-            --jq '.artifacts[] | select(.expired == false) | [.id, .name] | @tsv' \
-            > artifacts.tsv
-
-          if [ ! -s artifacts.tsv ]; then
-            echo "::error::The source run has no unexpired artifacts."
-            exit 1
-          fi
-
           while IFS=$'\t' read -r artifact_id artifact_name; do
             [ -n "$artifact_id" ] || continue
+            [[ "$artifact_name" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]] || exit 1
             echo "Downloading $artifact_name (artifact $artifact_id)"
             gh api "repos/$SOURCE_REPO/actions/artifacts/$artifact_id/zip" \
               > "downloaded-ext/$artifact_name"
@@ -91,6 +88,9 @@ jobs:
           find downloaded-ext -type f -printf '%P (%s bytes)\n' | sort
 
       - name: Extract and collect WASM extensions
+        if: steps.source.outputs.created != ''
+        env:
+          BUILT_AT: ${{ steps.source.outputs.created }}
         run: |
           set -euo pipefail
 
@@ -135,13 +135,17 @@ jobs:
                 *.wasm) ;;
                 *) name="${name}.wasm" ;;
               esac
-              cp -f "$file" "data/$name"
               collected=$((collected + 1))
+              # A scheduled sync must never undo a newer manual provider fix.
+              last_change=$(git log -1 --format=%ct -- "data/$name")
+              if (( ${last_change:-0} < BUILT_AT )); then
+                cp -f "$file" "data/$name"
+              fi
             fi
           done < <(find downloaded-ext -type f -print0)
 
           count="$(find data -maxdepth 1 -type f -name '*.wasm' | wc -l)"
-          echo "Copied $collected WASM file(s) from artifacts."
+          echo "Found $collected WASM file(s) in the artifacts."
           echo "data/ now contains $count WASM file(s):"
           find data -maxdepth 1 -type f -name '*.wasm' -printf '%f\n' | sort
 
@@ -150,6 +154,9 @@ jobs:
             exit 1
           fi
 
+      - name: Generate provider manifest
+        run: python3 scripts/manifest.py
+
       - name: Commit and push
         run: |
           set -euo pipefail
@@ -157,7 +164,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add data/ check.status run.java run.kt
+          git add data/ manifest.json
 
           if git diff --cached --quiet; then
             echo "No extension changes to commit."
